@@ -5,6 +5,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <functional>
+#include <optional>
+
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
 #include <QDBusMessage>
@@ -17,8 +20,10 @@
 #include <QJsonObject>
 #include <QProcess>
 #include <QSocketNotifier>
+#include <QStandardPaths>
 
 #include <KDEDModule>
+#include <KDirWatch>
 #include <KPluginFactory>
 
 #include "debug.h"
@@ -134,11 +139,10 @@ public:
         QString nativeMessagingHostsDir;
     };
 
-    BrowserIntegrationFlatpakIntegrator(QObject *parent, const QList<QVariant> &)
-        : KDEDModule(parent)
+    /** List of Flatpak browsers we support. */
+    static QList<BrowserInfo> supportedBrowsers()
     {
-        // List of Flatpak browsers we support.
-        const QList<BrowserInfo> supportedBrowsers = {
+        return {
             {BrowserBase::Firefox, u"org.mozilla.firefox"_s, u"/.mozilla/native-messaging-hosts"_s},
             {BrowserBase::Firefox, u"io.gitlab.librewolf-community"_s, u"/.librewolf/native-messaging-hosts"_s},
             {BrowserBase::Firefox, u"net.waterfox.waterfox"_s, u"/.waterfox/native-messaging-hosts"_s},
@@ -148,25 +152,23 @@ public:
             {BrowserBase::Chromium, u"io.github.ungoogled_software.ungoogled_chromium"_s, u"/config/chromium/NativeMessagingHosts"_s},
             {BrowserBase::Chromium, u"com.microsoft.Edge"_s, u"/config/microsoft-edge/NativeMessagingHosts"_s},
         };
+    }
 
-        // Set up Flatpak permissions for each browser
-        for (const auto &browser : supportedBrowsers) {
-            auto flatpak = new QProcess(this);
-            connect(flatpak, &QProcess::finished, this, [flatpak](int, QProcess::ExitStatus) {
-                flatpak->deleteLater();
-            });
-            flatpak->start(u"flatpak"_s, {u"override"_s, u"--user"_s, u"--talk-name=org.kde.plasma.browser.integration"_s, browser.id});
-        }
-
+    BrowserIntegrationFlatpakIntegrator(QObject* parent, const QList<QVariant>&)
+        : KDEDModule(parent)
+    {
         // Register on separate bus connection to avoid exposing other services to the sandbox
         auto connection = QDBusConnection::connectToBus(QDBusConnection::SessionBus, "org.kde.plasma.browser.integration"_L1);
         connection.registerService("org.kde.plasma.browser.integration"_L1);
         connection.registerObject("/org/kde/plasma/browser/integration"_L1, this, QDBusConnection::ExportAllSlots);
 
-        // Create messaging hosts for each supported browser
-        for (const auto &browser : supportedBrowsers) {
-            createMessagingHost(browser); // always create integration regardless of the browser being installed so we can be ready for if it is installed
-        }
+        // Browsers, or Flatpak itself, may get installed while we are running.
+        connect(&m_watcher, &KDirWatch::created, this, &BrowserIntegrationFlatpakIntegrator::integrateInstalledBrowsers);
+        connect(&m_watcher, &KDirWatch::dirty, this, &BrowserIntegrationFlatpakIntegrator::integrateInstalledBrowsers);
+        watchInstallation(qEnvironmentVariable("FLATPAK_SYSTEM_DIR", u"/var/lib/flatpak"_s));
+        watchInstallation(qEnvironmentVariable("FLATPAK_USER_DIR", QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/flatpak"_L1));
+
+        integrateInstalledBrowsers();
     }
 
 public Q_SLOTS:
@@ -177,6 +179,97 @@ public Q_SLOTS:
     }
 
 private:
+    /** Watch a Flatpak installation for changes. It doesn't need to exist yet. */
+    void watchInstallation(const QString& path)
+    {
+        // Flatpak touches this file whenever it has installed or removed something.
+        const QString changedFile = path + "/.changed"_L1;
+        if (!m_watcher.contains(changedFile)) {
+            m_watcher.addFile(changedFile);
+        }
+    }
+
+    /** Run flatpak and pass its output to @p callback, or std::nullopt if it failed. */
+    void runFlatpak(const QStringList& args, const std::function<void(const std::optional<QString>& output)>& callback)
+    {
+        auto flatpak = new QProcess(this);
+        connect(flatpak, &QProcess::finished, this, [flatpak, callback](int exitCode, QProcess::ExitStatus exitStatus) {
+            flatpak->deleteLater();
+            if (exitStatus != QProcess::NormalExit || exitCode != 0) {
+                qCWarning(INTEGRATOR) << "Failed to run flatpak" << flatpak->arguments() << ":" << flatpak->readAllStandardError();
+                callback(std::nullopt);
+                return;
+            }
+            callback(QString::fromUtf8(flatpak->readAllStandardOutput()));
+        });
+        connect(flatpak, &QProcess::errorOccurred, this, [flatpak, callback](QProcess::ProcessError error) {
+            if (error != QProcess::FailedToStart) {
+                return; // finished is emitted as well
+            }
+            flatpak->deleteLater();
+            qCWarning(INTEGRATOR) << "Failed to start flatpak:" << flatpak->errorString();
+            callback(std::nullopt);
+        });
+        flatpak->start(u"flatpak"_s, args);
+    }
+
+    /** Set up all supported browsers that are installed in any Flatpak installation and haven't been set up yet. */
+    void integrateInstalledBrowsers()
+    {
+        if (m_updating) {
+            m_updateAgain = true;
+            return;
+        }
+
+        if (QStandardPaths::findExecutable(u"flatpak"_s).isEmpty()) {
+            qCDebug(INTEGRATOR) << "Flatpak is not installed";
+            return;
+        }
+
+        m_updating = true;
+        m_updateAgain = false;
+
+        // Custom installations are only known to Flatpak. Watch them before listing so we don't miss a change in between.
+        runFlatpak({u"--installations"_s}, [this](const std::optional<QString>& installations) {
+            const auto paths = installations.value_or(QString()).split(u'\n', Qt::SkipEmptyParts);
+            for (const auto& path : paths) {
+                watchInstallation(path);
+            }
+
+            runFlatpak({u"list"_s, u"--app"_s, u"--columns=application"_s}, [this](const std::optional<QString>& apps) {
+                if (apps) {
+                    integrateBrowsers(apps->split(u'\n', Qt::SkipEmptyParts));
+                }
+
+                m_updating = false;
+                if (m_updateAgain) {
+                    integrateInstalledBrowsers();
+                }
+            });
+        });
+    }
+
+    void integrateBrowsers(const QStringList& installedApps)
+    {
+        QStringList integratedBrowsers;
+        const auto browsers = supportedBrowsers();
+        for (const auto& browser : browsers) {
+            if (!installedApps.contains(browser.id)) {
+                continue;
+            }
+            integratedBrowsers.append(browser.id);
+            if (m_integratedBrowsers.contains(browser.id)) {
+                continue;
+            }
+
+            // Allow the browser to talk to us
+            runFlatpak({u"override"_s, u"--user"_s, u"--talk-name=org.kde.plasma.browser.integration"_s, browser.id}, [](const std::optional<QString>&) { });
+            createMessagingHost(browser);
+        }
+        // Forget removed browsers, their data may be gone when they get installed again.
+        m_integratedBrowsers = integratedBrowsers;
+    }
+
     char *safe_strerror(int error)
     {
         constexpr auto maxBufferSize = 1024;
@@ -314,6 +407,11 @@ private:
             extensionDefinition.write(QJsonDocument(extensionDefinitionObject).toJson());
         }
     }
+
+    KDirWatch m_watcher;
+    QStringList m_integratedBrowsers;
+    bool m_updating = false;
+    bool m_updateAgain = false;
 };
 
 K_PLUGIN_FACTORY_WITH_JSON(BrowserIntegrationFlatpakIntegratorFactory,
